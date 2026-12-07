@@ -3,8 +3,6 @@
 # Licensed under the Academic Free License version 3.0
 
 import torch as to
-import h5py
-import time
 from typing import Dict, Optional, Tuple, Union, Any
 from math import pi as MATH_PI
 from tvo import get_device
@@ -16,35 +14,6 @@ from tvo.variational._utils import mean_posterior
 
 def _get_hash(x: to.Tensor) -> int:
     return hash(x.detach().cpu().numpy().tobytes())
-
-class Timer(object):
-    """
-    A context manager for measuring the execution time of a code block and storing the result in a dictionary.
-
-    Parameters
-    ----------
-    dictionary : dict
-        A dictionary where the elapsed time will be stored.
-    name : str
-        The key to use in the dictionary for storing the elapsed time.
-    """
-
-    def __init__(self, dictionary, name=""):
-        self.dictionary = dictionary
-        self.name = name
-
-    def __enter__(self):
-        """
-        Starts the timer.
-        """
-        self.start = time.monotonic()
-
-    def __exit__(self, type, value, traceback):
-        """
-        Stops the timer and stores the elapsed time in the dictionary.
-        """
-        elapsed = time.monotonic() - self.start
-        self.dictionary[self.name] = self.dictionary.get(self.name, 0) + elapsed
 
 class SSSC_IN(Sampler, Optimized, Reconstructor):
     def __init__(
@@ -73,7 +42,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                             computed if a datapoint evaluates a state that has been evaluated for
                             another datapoint before. The storage will be cleared after each epoch.
         :param precision: Floating point precision required. Must be one of torch.float32 or
-                          torch.float64.
+                            torch.float64.
         """
         assert precision in (to.float32, to.float64), "precision must be one of torch.float{32,64}"
         device = get_device()
@@ -109,8 +78,6 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         self._storage: Optional[Dict[int, to.Tensor]] = {} if use_storage else None
         self._counter_sigma = to.zeros((1,), dtype=precision, device=device)
         
-        self.timer = {}
-
         self._config = dict(
             shape=self._shape,
             use_storage=use_storage,
@@ -139,14 +106,16 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         H = self.shape[1]
         if init is not None:
             assert init.shape == (H,)
-            return 0.0 * init.to(dtype=self.precision, device=get_device())
+            return init.to(dtype=self.precision, device=get_device())
+            # return 0.0 * init.to(dtype=self.precision, device=get_device())         # experiments Jan
         else:
             mus_init = to.normal(
                 mean=to.zeros(H, dtype=self.precision, device=get_device()),
                 std=to.ones(H, dtype=self.precision, device=get_device()),
             )
             broadcast(mus_init)
-            return 0.0 * mus_init
+            return mus_init
+            # return 0.0 *  mus_init                                                   # experiments Jan
 
     def _init_Psi(self, init: Optional[to.Tensor]):
         H = self.shape[1]
@@ -197,15 +166,17 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         return (Y.sample(), hidden_state) if must_return_hidden_state else Y.sample()
 
 
-    def _common_e_m_step_terms(
+    def _common_e_m_step_terms_nan(
         self, state: to.Tensor
     ) -> Tuple[to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor]:
         K_float = state.to(dtype=self.precision)
         
-        W = self.theta["W"].clone()
-        sigma2 = self.theta["sigma2"].clone()
-        Psi = self.theta["Psi"].clone()
-        mus = self.theta["mus"].clone()
+        W, mus, Psi, sigma2 = (
+            self.theta["W"].clone(),
+            self.theta["mus"].clone(),
+            self.theta["Psi"].clone(),
+            self.theta["sigma2"].clone(),
+        )
 
         W_s = W @ to.diag(K_float)
         
@@ -243,28 +214,24 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             self.theta["Psi"].clone(),
             self.theta["sigma2"].clone(),
         )
-        with Timer(self.timer, "em: compute W_s"):
-            W_s = W[None, None] * Kfloat[:, :, None]  # (batch_size, S, D, H)
         
-        with Timer(self.timer, "em: invert Psi"):
-            try:
-                Inv_Psi = to.linalg.inv(Psi)  # (H, H)
-            except Exception:
-                Inv_Psi = to.linalg.pinv(Psi)  # (H, H)
+        W_s = W[None, None] * Kfloat[:, :, None]  # (batch_size, S, D, H)
         
-        with Timer(self.timer, "em: minor computations 1"):
-            Inv_Lambda_s_Psi_sigma2 = W_s.transpose(-1, -2) @ W_s @ Psi[None, None]  # (batch_size, S, H, H)
-            Inv_Lambda_s_Psi_sigma2 += sigma2 * self._eyeH[None, None]
+        try:
+            Inv_Psi = to.linalg.inv(Psi)  # (H, H)
+        except Exception:
+            Inv_Psi = to.linalg.pinv(Psi)  # (H, H)
         
-        with Timer(self.timer, "em: compute Lambda_s"):
-            try:
-                Lambda_s = Psi[None, None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
-            except Exception:
-                Lambda_s = Psi[None, None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
+        Inv_Lambda_s_Psi_sigma2 = W_s.transpose(-1, -2) @ W_s @ Psi[None, None]  # (batch_size, S, H, H)
+        Inv_Lambda_s_Psi_sigma2 += sigma2 * self._eyeH[None, None]
+        
+        try:
+            Lambda_s = Psi[None, None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
+        except Exception:
+            Lambda_s = Psi[None, None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
                         
-        with Timer(self.timer, "em: minor computations 2"):
-            Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
-            Lambda_s *= sigma2
+        Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
+        Lambda_s *= sigma2
         
         return (
             W_s,
@@ -286,28 +253,24 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             self.theta["Psi"].clone(),
             self.theta["sigma2"].clone(),
         )
-        with Timer(self.timer, "em: compute W_s"):
-            W_s = W[None] * Kfloat[:, None]  # (batch_size * S, D, H)
+
+        W_s = W[None] * Kfloat[:, None]  # (batch_size * S, D, H)
         
-        with Timer(self.timer, "new em: invert Psi"):
-            try:
-                Inv_Psi = to.linalg.inv(Psi)  # (H, H)
-            except Exception:
-                Inv_Psi = to.linalg.pinv(Psi)  # (H, H)
+        try:
+            Inv_Psi = to.linalg.inv(Psi)  # (H, H)
+        except Exception:
+            Inv_Psi = to.linalg.pinv(Psi)  # (H, H)
         
-        with Timer(self.timer, "new em: minor computations 1"):
-            Inv_Lambda_s_Psi_sigma2 = W_s.transpose(-1, -2) @ W_s @ Psi[None]  # (batch_size, S, H, H)
-            Inv_Lambda_s_Psi_sigma2 += sigma2 * self._eyeH[None]
+        Inv_Lambda_s_Psi_sigma2 = W_s.transpose(-1, -2) @ W_s @ Psi[None]  # (batch_size, S, H, H)
+        Inv_Lambda_s_Psi_sigma2 += sigma2 * self._eyeH[None]
         
-        with Timer(self.timer, "new em: compute Lambda_s"):
-            try:
-                Lambda_s = Psi[None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
-            except Exception:
-                Lambda_s = Psi[None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
-                        
-        with Timer(self.timer, "new em: minor computations 2"):
-            Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
-            Lambda_s *= sigma2
+        try:
+            Lambda_s = Psi[None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
+        except Exception:
+            Lambda_s = Psi[None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
+
+        Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
+        Lambda_s *= sigma2
         
         return (
             W_s,
@@ -340,7 +303,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             self.theta["sigma2"].clone(),
             self.theta["pies"].clone(),
         )
-        pies = _pies.clamp(1e-2, 1.0 - 1e-2)
+        pies = _pies.clamp(1e-5, 1.0 - 1e-5)
         Kbool = states.to(dtype=to.bool)
         Kfloat = states.to(dtype=precision)
         batch_size, S = data.shape[0], Kfloat.shape[1]
@@ -370,7 +333,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                         Inv_Lambda_s,
                         Lambda_s,
                         Lambda_s_W_s_sigma2inv,
-                    ) = self._common_e_m_step_terms(Kbool[n, s])
+                    ) = self._common_e_m_step_terms_nan(Kbool[n, s])
 
                     Inv_C_s = (
                         self._eyeD / sigma2
@@ -444,29 +407,27 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         
         lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
         
-        with Timer(self.timer, "compute determinant"):
-            log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
+        log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
 
-        with Timer(self.timer, "mahalanobis new"):
-            datapoint_norm_new = to.sum(data**2, dim=1)
-            W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
-            Lambda_s_W_s_T_x_new = Lambda_s @ W_s_T_x_new
-            W_s_T_W_s_new = W_s.transpose(-1, -2) @ W_s
-            W_s_T_W_s_mus_new = to.sum(W_s_T_W_s_new * mus, dim=-1)
-            
-            mahalanobis_alpha_new = - to.sum(W_s_T_x_new * Lambda_s_W_s_T_x_new, dim=-2).squeeze(-1) / sigma2
-            mahalanobis_alpha_new += datapoint_norm_new[:, None]
-            mahalanobis_alpha_new /= sigma2
-            
-            mahalanobis_beta_new = - to.sum(W_s_T_W_s_mus_new * Lambda_s_W_s_T_x_new.squeeze(-1), dim=-1) / sigma2
-            mahalanobis_beta_new += to.sum(W_s_T_x_new.squeeze() * mus, dim=-1)
-            mahalanobis_beta_new /= sigma2
-            
-            mahalanobis_gamma_new = - to.sum(W_s_T_W_s_mus_new * (Lambda_s @ W_s_T_W_s_mus_new[..., None]).squeeze(-1), dim=-1) / sigma2
-            mahalanobis_gamma_new += to.sum(W_s_T_W_s_mus_new * mus, dim=-1)
-            mahalanobis_gamma_new /= sigma2
-            
-            mahalanobis_new = mahalanobis_alpha_new - 2.0 *  mahalanobis_beta_new + mahalanobis_gamma_new
+        datapoint_norm_new = to.sum(data**2, dim=1)
+        W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
+        Lambda_s_W_s_T_x_new = Lambda_s @ W_s_T_x_new
+        W_s_T_W_s_new = W_s.transpose(-1, -2) @ W_s
+        W_s_T_W_s_mus_new = to.sum(W_s_T_W_s_new * mus, dim=-1)
+        
+        mahalanobis_alpha_new = - to.sum(W_s_T_x_new * Lambda_s_W_s_T_x_new, dim=-2).squeeze(-1) / sigma2
+        mahalanobis_alpha_new += datapoint_norm_new[:, None]
+        mahalanobis_alpha_new /= sigma2
+        
+        mahalanobis_beta_new = - to.sum(W_s_T_W_s_mus_new * Lambda_s_W_s_T_x_new.squeeze(-1), dim=-1) / sigma2
+        mahalanobis_beta_new += to.sum(W_s_T_x_new.squeeze() * mus, dim=-1)
+        mahalanobis_beta_new /= sigma2
+        
+        mahalanobis_gamma_new = - to.sum(W_s_T_W_s_mus_new * (Lambda_s @ W_s_T_W_s_mus_new[..., None]).squeeze(-1), dim=-1) / sigma2
+        mahalanobis_gamma_new += to.sum(W_s_T_W_s_mus_new * mus, dim=-1)
+        mahalanobis_gamma_new /= sigma2
+        
+        mahalanobis_new = mahalanobis_alpha_new - 2.0 *  mahalanobis_beta_new + mahalanobis_gamma_new
             
         lpj -= 0.5 * (
             log_det_C_s_wo_last_term
@@ -490,7 +451,6 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
     def log_pseudo_joint(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
         """Evaluate log-pseudo-joints for SSSC_IN."""
         lpj = self._lpj_fn(data, states)
-        start = time.monotonic()
         min_ = to.finfo(self.precision).min
         lpj[to.isnan(lpj)] = min_
         lpj[to.isinf(lpj)] = min_
@@ -503,7 +463,8 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         if lpj is None:
             lpj = self.log_pseudo_joint(data, states)
 
-        pies = self.theta["pies"]#.clamp(1e-2, 1.0 - 1e-2)
+        pies = self.theta["pies"]
+        # pies = self.theta["pies"].clamp(1e-2, 1.0 - 1e-2)                     # experiments Jan
         D, H = self.shape
         
         notnan = to.logical_not(to.isnan(data))
@@ -566,7 +527,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                         _,
                         Lambda_s,
                         Lambda_s_W_s_sigma2inv,
-                    ) = self._common_e_m_step_terms(state)
+                    ) = self._common_e_m_step_terms_nan(state)
 
                 log_det_Lambda_s[n,s] = to.linalg.slogdet(Lambda_s)[1]  # (1,)
                 datapoint_norm = datapoint - W_s @ mus  # (D,)
@@ -592,27 +553,27 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         states: TVOVariationalStates,
         **kwargs: Dict[str, Any],
     ):
-        with Timer(self.timer, "update_param_batch_notnan"):
-            lpj = states.lpj[idx]
-            Kfloat = states.K[idx].to(dtype=lpj.dtype)
 
-            use_storage = False #self._use_storage and self._storage is not None and len(self._storage) > 0
+        lpj = states.lpj[idx]
+        Kfloat = states.K[idx].to(dtype=lpj.dtype)
 
-            (
-                W_s,
-                mus,
-                _,
-                _,
-                Lambda_s,
-                Lambda_s_W_s_sigma2inv,
-            ) = self._common_e_m_step_terms_notnan(states=Kfloat)
-        
-            log_det_Lambda_s = to.linalg.slogdet(Lambda_s)[1]  # (batch_size, S)
-            datapoint_norm = batch[:, None] - to.einsum("nsdh,h->nsd", W_s, mus)  # (batch_size, S, D)
-        
-            batch_kappas = mus[None, None] + to.einsum("nshd,nsd->nsh", Lambda_s_W_s_sigma2inv, datapoint_norm)  # (batch_size, S, H)
-        
-            batch_Lambdas_plus_kappas_kappasT = Lambda_s + batch_kappas[:, :, :, None] @ batch_kappas[:, :, None]  # (batch_size, S, H, H)
+        use_storage = False #self._use_storage and self._storage is not None and len(self._storage) > 0
+
+        (
+            W_s,
+            mus,
+            _,
+            _,
+            Lambda_s,
+            Lambda_s_W_s_sigma2inv,
+        ) = self._common_e_m_step_terms_notnan(states=Kfloat)
+    
+        log_det_Lambda_s = to.linalg.slogdet(Lambda_s)[1]  # (batch_size, S)
+        datapoint_norm = batch[:, None] - to.einsum("nsdh,h->nsd", W_s, mus)  # (batch_size, S, D)
+    
+        batch_kappas = mus[None, None] + to.einsum("nshd,nsd->nsh", Lambda_s_W_s_sigma2inv, datapoint_norm)  # (batch_size, S, H)
+    
+        batch_Lambdas_plus_kappas_kappasT = Lambda_s + batch_kappas[:, :, :, None] @ batch_kappas[:, :, None]  # (batch_size, S, H, H)
         
         return (
             log_det_Lambda_s,
@@ -655,33 +616,33 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                 states=states,
                 **kwargs
             )
-        with Timer(self.timer, "update_param_batch"):
-            batch_xpt_s = mean_posterior(Kfloat, lpj)  # (batch_size,H)
-            batch_xpt_sz = mean_posterior(Kfloat * batch_kappas, lpj)  # (batch_size, H)
-            ssT = Kfloat.unsqueeze(-1) @ Kfloat.unsqueeze(-2)
-            batch_xpt_szszT = mean_posterior(
-                ssT * batch_Lambdas_plus_kappas_kappasT, lpj
-            )  # (batch_size, H, H)
-            batch_xpt_z = mean_posterior(batch_kappas, lpj)  # (batch_size, H)
-            batch_xpt_zzT = mean_posterior(batch_Lambdas_plus_kappas_kappasT, lpj)  # (batch_size, H, H)
-            batch_xpt_log_det_Lambda_s = mean_posterior(log_det_Lambda_s, lpj)  # (batch_size,)
-            batch_xpt_lpj = mean_posterior(lpj, lpj)  # (1,)
-            # stable version of log sum exp
-            max_lpj = to.max(lpj, dim=-1)[0] - 10.0
-            batch_log_sum_exp = to.log(to.sum(to.exp(lpj - max_lpj[:,None]), dim=-1))
-            batch_log_sum_exp += max_lpj
-            
-            self._my_sum_xpt_s.add_(to.sum(batch_xpt_s, dim=0))  # (H,)
-            self._my_sum_xpt_sz.add_(to.sum(batch_xpt_sz, dim=0))  # (H,)
-            self._my_sum_xpt_szszT.add_(to.sum(batch_xpt_szszT, dim=0))  # (H, H)
-            self._my_sum_xpt_z.add_(to.sum(batch_xpt_z, dim=0))  # (H,)
-            self._my_sum_xpt_zzT.add_(to.sum(batch_xpt_zzT, dim=0))  # (H,H)
-            self._my_sum_diag_yyT.add_(to.sum(batch**2, dim=0))  # (D,)
-            self._my_sum_y_szT.add_(batch.t() @ batch_xpt_sz)  # (D, H)
-            self._my_N.add_(batch_size)  # (1,)
-            self._my_sum_xpt_log_det_Lambda_s.add_(to.sum(batch_xpt_log_det_Lambda_s, dim=0))  # (1,)
-            self._my_sum_xpt_lpj.add_(to.sum(batch_xpt_lpj, dim=0))  # (1,)
-            self._my_sum_log_sum_exp.add_(to.sum(batch_log_sum_exp, dim=0))  # (1,)
+
+        batch_xpt_s = mean_posterior(Kfloat, lpj)  # (batch_size,H)
+        batch_xpt_sz = mean_posterior(Kfloat * batch_kappas, lpj)  # (batch_size, H)
+        ssT = Kfloat.unsqueeze(-1) @ Kfloat.unsqueeze(-2)
+        batch_xpt_szszT = mean_posterior(
+            ssT * batch_Lambdas_plus_kappas_kappasT, lpj
+        )  # (batch_size, H, H)
+        batch_xpt_z = mean_posterior(batch_kappas, lpj)  # (batch_size, H)
+        batch_xpt_zzT = mean_posterior(batch_Lambdas_plus_kappas_kappasT, lpj)  # (batch_size, H, H)
+        batch_xpt_log_det_Lambda_s = mean_posterior(log_det_Lambda_s, lpj)  # (batch_size,)
+        batch_xpt_lpj = mean_posterior(lpj, lpj)  # (1,)
+        # stable version of log sum exp
+        max_lpj = to.max(lpj, dim=-1)[0] - 10.0
+        batch_log_sum_exp = to.log(to.sum(to.exp(lpj - max_lpj[:,None]), dim=-1))
+        batch_log_sum_exp += max_lpj
+        
+        self._my_sum_xpt_s.add_(to.sum(batch_xpt_s, dim=0))  # (H,)
+        self._my_sum_xpt_sz.add_(to.sum(batch_xpt_sz, dim=0))  # (H,)
+        self._my_sum_xpt_szszT.add_(to.sum(batch_xpt_szszT, dim=0))  # (H, H)
+        self._my_sum_xpt_z.add_(to.sum(batch_xpt_z, dim=0))  # (H,)
+        self._my_sum_xpt_zzT.add_(to.sum(batch_xpt_zzT, dim=0))  # (H,H)
+        self._my_sum_diag_yyT.add_(to.sum(batch**2, dim=0))  # (D,)
+        self._my_sum_y_szT.add_(batch.t() @ batch_xpt_sz)  # (D, H)
+        self._my_N.add_(batch_size)  # (1,)
+        self._my_sum_xpt_log_det_Lambda_s.add_(to.sum(batch_xpt_log_det_Lambda_s, dim=0))  # (1,)
+        self._my_sum_xpt_lpj.add_(to.sum(batch_xpt_lpj, dim=0))  # (1,)
+        self._my_sum_log_sum_exp.add_(to.sum(batch_log_sum_exp, dim=0))  # (1,)
 
     def _compute_entropies(self, theta: Dict[str, to.Tensor]):
         # model parameters
@@ -825,12 +786,17 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
 
         pies[:] = self._my_sum_xpt_s / N
         mus[:] = self._my_sum_xpt_z / N
-        Psi[:] = self._my_sum_xpt_zzT / N - to.outer(mus, mus)# + self._eps_eyeH
+        Psi[:] = self._my_sum_xpt_zzT / N - to.outer(mus, mus) + self._eps_eyeH
+        # Psi[:] = self._my_sum_xpt_zzT / N - to.outer(mus, mus)                                # experiments Jan
         
-        if self._counter_sigma > -1:
+        if self._counter_sigma > -1:                                                            # possibly fix sigma in the beginning of learning
             sigma2[:] = (
                 self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_y_szT @ W.t())
-            ) / N / D# + eps
+            ) / N / D + eps
+        # if self._counter_sigma > -1:                                                          # experiments Jan
+        #     sigma2[:] = (
+        #         self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_y_szT @ W.t())
+        #     ) / N / D 
         self._counter_sigma += 1
         
         # compute elbo and entropy sum after M-step
@@ -838,8 +804,8 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         #entropy_sum = self._compute_entropies(theta=theta)
         
         #print("Entropy sum:       ", entropy_sum)
-        #print("ELBO:             ", elbo)
-        #print("diff:               ", elbo - entropy_sum)
+        #print("ELBO:              ", elbo)
+        #print("diff:              ", elbo - entropy_sum)
         
         # ensure that elbo is non-decreasing
         if self._elbo_old  > elbo and not to.isclose(self._elbo_old, elbo):
@@ -847,9 +813,6 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             breakpoint()
         
         self._elbo_old = elbo.clone()
-        
-        print(self.timer)
-        self.timer = {}
         
         self._my_sum_y_szT[:] = 0.0
         self._my_sum_xpt_szszT[:] = 0.0
@@ -917,7 +880,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                         _,
                         _,
                         Lambda_s_W_s_sigma2inv,
-                    ) = self._common_e_m_step_terms(state, notnan[n])
+                    ) = self._common_e_m_step_terms_nan(state, notnan[n])
 
                 datapoint_norm = datapoint_notnan - W_s @ mus_s  # (D,)
 

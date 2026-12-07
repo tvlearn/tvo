@@ -114,14 +114,14 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
         H = self.shape[1]
         if init is not None:
             assert init.shape == (H,)
-            return 0.0 * init.to(dtype=self.precision, device=get_device())
+            return init.to(dtype=self.precision, device=get_device())
         else:
             mus_init = to.normal(
                 mean=to.zeros(H, dtype=self.precision, device=get_device()),
                 std=to.ones(H, dtype=self.precision, device=get_device()),
             )
             broadcast(mus_init)
-            return 0.0 * mus_init
+            return mus_init
 
     def _init_Psi(self, init: Optional[to.Tensor]):
         H = self.shape[1]
@@ -184,7 +184,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
             self.theta["mus"],
             self.theta["Psi"],
         )
-        pies = _pies#.clamp(1e-2, 1.0 - 1e-2)
+        pies = _pies.clamp(1e-5, 1.0 - 1e-5)
         Kfloat = states.type_as(pies)
         N, D, S, H = data.shape + states.shape[1:]
         eyeD = to.eye(D, dtype=precision, device=get_device())
@@ -273,7 +273,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
             self.theta["sigma2"],
             self.theta["pies"],
         )
-        pies = _pies#.clamp(1e-5, 1.0 - 1e-2)
+        pies = _pies.clamp(1e-5, 1.0 - 1e-5)
         Kbool = states.to(dtype=to.bool)
         Kfloat = states.to(dtype=precision)
         batch_size, S = data.shape[0], Kbool.shape[1]
@@ -517,7 +517,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
                 + self._my_sum_xpt_szszT
                 - 2.0 * mus.unsqueeze(1) * self._my_sum_xpt_ssz
             )
-            Psi[:] = _Psi * Inv_my_sum_xpt_ssT# + eps_eyeH
+            Psi[:] = _Psi * Inv_my_sum_xpt_ssT + eps_eyeH
             self._my_sum_xpt_ssz[:] = 0.0
         else:
             Psi[:] = (
@@ -525,7 +525,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
              ) * Inv_my_sum_xpt_ssT# + eps_eyeH
         sigma2[:] = (
             self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_xpt_sz_xpt_szT @ (W.t() @ W))
-        ) / N / D# + eps
+        ) / N / D + eps
 
         self._my_sum_y_szT[:] = 0.0
         self._my_sum_xpt_szszT[:] = 0.0
