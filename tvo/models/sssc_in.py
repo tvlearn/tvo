@@ -208,7 +208,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         mus = self.theta["mus"].clone()
 
         W_s = W @ to.diag(K_float)
-
+        
         try:
             Inv_Psi = to.linalg.inv(Psi)
         except Exception:
@@ -243,7 +243,6 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             self.theta["Psi"].clone(),
             self.theta["sigma2"].clone(),
         )
-        
         with Timer(self.timer, "em: compute W_s"):
             W_s = W[None, None] * Kfloat[:, :, None]  # (batch_size, S, D, H)
         
@@ -262,8 +261,51 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
                 Lambda_s = Psi[None, None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
             except Exception:
                 Lambda_s = Psi[None, None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
-                
+                        
         with Timer(self.timer, "em: minor computations 2"):
+            Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
+            Lambda_s *= sigma2
+        
+        return (
+            W_s,
+            mus,
+            Psi,
+            Inv_Lambda_s_Psi_sigma2,
+            Lambda_s,
+            Lambda_s_W_s_sigma2inv,
+        )
+        
+    def _common_e_m_step_terms_notnan_unique(
+        self, states: to.Tensor
+    ) -> Tuple[to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor]:
+        Kfloat = states.to(dtype=self.precision)
+        
+        W, mus, Psi, sigma2 = (
+            self.theta["W"].clone(),
+            self.theta["mus"].clone(),
+            self.theta["Psi"].clone(),
+            self.theta["sigma2"].clone(),
+        )
+        with Timer(self.timer, "em: compute W_s"):
+            W_s = W[None] * Kfloat[:, None]  # (batch_size * S, D, H)
+        
+        with Timer(self.timer, "new em: invert Psi"):
+            try:
+                Inv_Psi = to.linalg.inv(Psi)  # (H, H)
+            except Exception:
+                Inv_Psi = to.linalg.pinv(Psi)  # (H, H)
+        
+        with Timer(self.timer, "new em: minor computations 1"):
+            Inv_Lambda_s_Psi_sigma2 = W_s.transpose(-1, -2) @ W_s @ Psi[None]  # (batch_size, S, H, H)
+            Inv_Lambda_s_Psi_sigma2 += sigma2 * self._eyeH[None]
+        
+        with Timer(self.timer, "new em: compute Lambda_s"):
+            try:
+                Lambda_s = Psi[None] @ to.linalg.inv(Inv_Lambda_s_Psi_sigma2)  # (batch_size, S, H, H)
+            except Exception:
+                Lambda_s = Psi[None] @ to.linalg.pinv(Inv_Lambda_s_Psi_sigma2)
+                        
+        with Timer(self.timer, "new em: minor computations 2"):
             Lambda_s_W_s_sigma2inv = Lambda_s @ W_s.transpose(-1, -2)
             Lambda_s *= sigma2
         
@@ -375,6 +417,13 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         #self._check_if_storage_reliable(incomplete=to.isnan(data).any(), batch_size=batch_size)
         use_storage = False#self._use_storage
 
+        states_flat = states.reshape(-1, H)
+        unique_states, inverse = to.unique(
+            states_flat,
+            dim=0,
+            return_inverse=True,
+        )
+        
         (
             W_s,
             mus,
@@ -384,17 +433,20 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             Lambda_s_W_s_sigma2inv,
         ) = self._common_e_m_step_terms_notnan(states=states)
         
-        lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
+        (
+            W_s_unique,
+            _,
+            _,
+            Inv_Lambda_s_Psi_sigma2_unique,
+            Lambda_s_unique,
+            Lambda_s_W_s_sigma2inv_unique,
+        ) = self._common_e_m_step_terms_notnan_unique(states=unique_states)
         
-        #with Timer(self.timer, "compute datapoint_norm"):
-        #    datapoint_norm = data[:, None] - to.einsum("nsdh,h->nsd", W_s, mus)  # (batch_size, S, D)
+        lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
         
         with Timer(self.timer, "compute determinant"):
             log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
 
-        #with Timer(self.timer, "compute Inv_C"):
-        #    Inv_C_s_sigma2 = self._eyeD[None, None] - W_s @ Lambda_s_W_s_sigma2inv  # (batch_size, S, D, D)
-        
         with Timer(self.timer, "mahalanobis new"):
             datapoint_norm_new = to.sum(data**2, dim=1)
             W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
@@ -415,12 +467,6 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
             mahalanobis_gamma_new /= sigma2
             
             mahalanobis_new = mahalanobis_alpha_new - 2.0 *  mahalanobis_beta_new + mahalanobis_gamma_new
-        
-        #with Timer(self.timer, "mahalanobis distance"):
-        #    mahalanobis = to.einsum("nsd,nsde,nse->ns", datapoint_norm, Inv_C_s_sigma2, datapoint_norm) / sigma2
-            
-        #if not to.allclose(mahalanobis, mahalanobis_new):
-        #    raise ValueError("WARNING: Mahalanobis distances differ")
             
         lpj -= 0.5 * (
             log_det_C_s_wo_last_term
@@ -781,7 +827,7 @@ class SSSC_IN(Sampler, Optimized, Reconstructor):
         mus[:] = self._my_sum_xpt_z / N
         Psi[:] = self._my_sum_xpt_zzT / N - to.outer(mus, mus)# + self._eps_eyeH
         
-        if self._counter_sigma > 10:
+        if self._counter_sigma > -1:
             sigma2[:] = (
                 self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_y_szT @ W.t())
             ) / N / D# + eps
