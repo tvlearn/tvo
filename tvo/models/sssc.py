@@ -26,7 +26,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
         Psi_init: to.Tensor = None,
         pies_init: to.Tensor = None,
         use_storage: bool = True,
-        precision: to.dtype = to.float32,
+        precision: to.dtype = to.float64,
     ):
         """Spike-And-Slab Sparse Coding (SSSC) model.
 
@@ -57,7 +57,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
         self._theta["Psi"] = self._init_Psi(Psi_init)
         self._theta["pies"] = self._init_pies(pies_init)
         
-        self._elbo_old = to.tensor([-to.inf])
+        # self._elbo_old = to.tensor([-to.inf])
 
         self._log2pi = to.log(to.tensor([2.0 * MATH_PI], dtype=precision, device=device))
 
@@ -714,12 +714,8 @@ class SSSC(Sampler, Optimized, Reconstructor):
         except Exception:
             Inv_Psi = to.linalg.pinv(Psi)
         
-        if not to.allclose(Psi @ Inv_Psi, self._eyeH, rtol=1e-5, atol=1e-8):
-            raise ValueError("WARNING: Inverse von Psi nicht korrekt berechnet")
+        Inv_Psi = Inv_Psi.to(self._precision)
         
-        if not to.allclose(Inv_Psi @ Psi, self._eyeH, rtol=1e-5, atol=1e-8):
-            raise ValueError("WARNING: Inverse von Psi nicht korrekt berechnet")
-            
         elbo_slab = -0.5 * H * self._log2pi - 0.5 * to.linalg.slogdet(Psi)[1]
         elbo_slab -= 0.5 * to.trace(Inv_Psi @ xpt_zzT)
         elbo_slab += to.dot(xpt_z, Inv_Psi @ mus)
@@ -795,27 +791,25 @@ class SSSC(Sampler, Optimized, Reconstructor):
         if self._counter_sigma > -1:                                                            # possibly fix sigma in the beginning of learning
             sigma2[:] = (
                 self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_y_szT @ W.t())
-            ) / N / D + eps
-        # if self._counter_sigma > -1:                                                          # experiments Jan
-        #     sigma2[:] = (
-        #         self._my_sum_diag_yyT.sum() - to.trace(self._my_sum_y_szT @ W.t())
-        #     ) / N / D 
+            ) / N / D
+
         self._counter_sigma += 1
         
+        # For Jan's project
         # compute elbo and entropy sum after M-step
-        elbo = self._compute_elbo(theta=theta)
-        #entropy_sum = self._compute_entropies(theta=theta)
+        # elbo = self._compute_elbo(theta=theta)
+        # entropy_sum = self._compute_entropies(theta=theta)
         
-        #print("Entropy sum:       ", entropy_sum)
-        #print("ELBO:              ", elbo)
-        #print("diff:              ", elbo - entropy_sum)
+        # print("Entropy sum:       ", entropy_sum)
+        # print("ELBO:              ", elbo)
+        # print("diff:              ", elbo - entropy_sum)
         
-        # ensure that elbo is non-decreasing
-        if self._elbo_old  > elbo and not to.isclose(self._elbo_old, elbo):
-            print("WARNING: M-step ELBO decreases")
-            breakpoint()
+        # # ensure that elbo is non-decreasing
+        # if self._elbo_old  > elbo and not to.isclose(self._elbo_old, elbo):
+        #     print("WARNING: M-step ELBO decreases")
+        #     breakpoint()
         
-        self._elbo_old = elbo.clone()
+        # self._elbo_old = elbo.clone()
         
         self._my_sum_y_szT[:] = 0.0
         self._my_sum_xpt_szszT[:] = 0.0

@@ -24,7 +24,7 @@ from data import get_bars_gfs, generate_data_and_write_to_h5
 from viz import Visualizer as _Visualizer, BSCVisualizer, SSSCVisualizer
 
 DEVICE = tvo.get_device()
-PRECISION = to.float32
+PRECISION = to.float64
 dtype_device_kwargs = {"dtype": PRECISION, "device": DEVICE}
 
 seed = 100
@@ -119,6 +119,7 @@ def bars_test():
     # initialize model
     H = args.H if args.H is not None else args.H_gen
     W_init = (
+        # gfs.clone()
         init_W_data_mean(data=data, H=H, dtype=PRECISION, device=DEVICE).contiguous()
         if comm_rank == 0
         else to.zeros((D, H), dtype=PRECISION, device=DEVICE)
