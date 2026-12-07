@@ -16,7 +16,7 @@ def _get_hash(x: to.Tensor) -> int:
     return hash(x.detach().cpu().numpy().tobytes())
 
 
-class SSSC_HI(Sampler, Optimized, Reconstructor):
+class SSSC_dependent(Sampler, Optimized, Reconstructor):
     def __init__(
         self,
         H: int,
@@ -31,15 +31,15 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
         reformulated_psi_update: bool = False,
         precision: to.dtype = to.float32,
     ):
-        """Spike-And-Slab Sparse Coding (SSSC_Hi) model.
+        """Spike-And-Slab Sparse Coding (SSSC_dependent) model.
 
         :param H: Number of hidden units.
         :param D: Number of observables.
-        :param W_init: Tensor with shape (H, D), initializes SSSC_HI weights.
-        :param sigma2_init: Tensor initializing SSSC_HI observable variance.
-        :param mus_init: Tensor with shape (H,), initializes SSSC_HI latent means.
-        :param Psi_init: Tensor with shape (H, H), initializes SSSC_HI latent variance.
-        :param pies_init: Tensor with shape (H,), initializes SSSC_HI priors.
+        :param W_init: Tensor with shape (H, D), initializes SSSC_dependent weights.
+        :param sigma2_init: Tensor initializing SSSC_dependent observable variance.
+        :param mus_init: Tensor with shape (H,), initializes SSSC_dependent latent means.
+        :param Psi_init: Tensor with shape (H, H), initializes SSSC_dependent latent variance.
+        :param pies_init: Tensor with shape (H,), initializes SSSC_dependent priors.
         :param reformulated_lpj: Use looped instead of batchified E-step and mathematically
                                  reformulated form of the log-pseudo-joint formula (exploiting
                                  matrix determinant lemma and Woodbury matrix identity). Yields
@@ -174,7 +174,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
 
     def _lpj_fn(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
         """
-        Straightforward batchified implementation of log-pseudo joint for SSSC_HI
+        Straightforward batchified implementation of log-pseudo joint for SSSC_dependent
         """
         precision = self.precision
         W, sigma2, _pies, mus, Psi = (
@@ -265,7 +265,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
 
     def _reformulated_lpj_fn(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
         """
-        Batchified implementation of log-pseudo joint for SSSC_HI using matrix determinant lemma and
+        Batchified implementation of log-pseudo joint for SSSC_dependent using matrix determinant lemma and
         Woodbury matrix identity to compute determinant and inverse of matrix C_s
         """
         precision = self.precision
@@ -337,7 +337,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
         return lpj
 
     def log_pseudo_joint(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
-        """Evaluate log-pseudo-joints for SSSC_HI."""
+        """Evaluate log-pseudo-joints for SSSC_dependent."""
         lpj_fn = self._reformulated_lpj_fn if self._reformulated_lpj else self._lpj_fn
         lpj = lpj_fn(data, states)
         min_ = to.finfo(self.precision).min
@@ -346,7 +346,7 @@ class SSSC_HI(Sampler, Optimized, Reconstructor):
         return lpj
 
     def log_joint(self, data: to.Tensor, states: to.Tensor, lpj=None) -> to.Tensor:
-        """Evaluate log-joints for SSSC_HI."""
+        """Evaluate log-joints for SSSC_dependent."""
         assert states.dtype == to.uint8
         notnan = to.logical_not(to.isnan(data))
         if lpj is None:

@@ -205,8 +205,8 @@ def get_args():
     )
 
     algo_parsers.add_parser(
-        "sssc_hi",
-        help="Run experiment with SSSC_HI",
+        "sssc_dependent",
+        help="Run experiment with SSSC_dependent",
         parents=comm_parents
         + [
             sssc_parser,
@@ -215,8 +215,8 @@ def get_args():
     )
     
     algo_parsers.add_parser(
-        "sssc_in",
-        help="Run experiment with SSSC_IN",
+        "sssc",
+        help="Run experiment with SSSC",
         parents=comm_parents
         + [
             sssc_parser,

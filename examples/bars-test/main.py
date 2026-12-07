@@ -13,7 +13,7 @@ import h5py
 
 import tvo
 from tvo.exp import EVOConfig, ExpConfig, Training
-from tvo.models import NoisyOR, BSC, SSSC_HI, SSSC_IN
+from tvo.models import NoisyOR, BSC, SSSC_dependent, SSSC
 from tvo.utils.parallel import pprint, broadcast, barrier
 from tvo.utils.param_init import init_W_data_mean, init_sigma2_default
 from tvo.utils.model_protocols import Sampler
@@ -24,7 +24,7 @@ from data import get_bars_gfs, generate_data_and_write_to_h5
 from viz import Visualizer as _Visualizer, BSCVisualizer, SSSCVisualizer
 
 DEVICE = tvo.get_device()
-PRECISION = to.float64
+PRECISION = to.float32
 dtype_device_kwargs = {"dtype": PRECISION, "device": DEVICE}
 
 seed = 100
@@ -79,8 +79,8 @@ def bars_test():
                 pies_init=to.full((args.H_gen,), pi_gen, **dtype_device_kwargs),
                 precision=PRECISION,
             )
-        elif args.model == "sssc_hi":
-            gen_model = SSSC_HI(
+        elif args.model == "sssc_dependent":
+            gen_model = SSSC_dependent(
                 H=args.H_gen,
                 D=D,
                 W_init=gfs,
@@ -90,8 +90,8 @@ def bars_test():
                 Psi_init=to.eye(args.H_gen, **dtype_device_kwargs) * args.Psi_gen,
                 precision=PRECISION,
             )
-        elif args.model == "sssc_in":
-            gen_model = SSSC_IN(
+        elif args.model == "sssc":
+            gen_model = SSSC(
                 H=args.H_gen,
                 D=D,
                 W_init=gfs,
@@ -136,8 +136,8 @@ def bars_test():
     model = {
         "nor": NoisyOR(pi_init=pies_init, **model_kwargs),
         "bsc": BSC(sigma2_init=sigma2_init, pies_init=pies_init, **model_kwargs),
-        "sssc_hi": SSSC_HI(sigma2_init=sigma2_init, pies_init=pies_init, **model_kwargs),
-        "sssc_in": SSSC_IN(sigma2_init=sigma2_init, pies_init=pies_init, **model_kwargs),
+        "sssc_dependent": SSSC_dependent(sigma2_init=sigma2_init, pies_init=pies_init, **model_kwargs),
+        "sssc": SSSC(sigma2_init=sigma2_init, pies_init=pies_init, **model_kwargs),
     }[args.model]
 
     # define hyperparameters of the variational optimization
@@ -159,7 +159,7 @@ def bars_test():
     # initialize visualizer
     pprint("Initializing visualizer")
     Visualizer = (
-        {"nor": _Visualizer, "bsc": BSCVisualizer, "sssc_hi": SSSCVisualizer, "sssc_in": SSSCVisualizer}[args.model]
+        {"nor": _Visualizer, "bsc": BSCVisualizer, "sssc_dependent": SSSCVisualizer, "sssc": SSSCVisualizer}[args.model]
         if comm_rank == 0
         else None
     )
