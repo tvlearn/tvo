@@ -7,6 +7,7 @@ import sys
 import time
 import datetime
 import torch as to
+import numpy as np
 
 import tvo
 from tvo.exp import EVOConfig, ExpConfig, Training
@@ -97,7 +98,8 @@ def bars_test(shuffleforget=False, shufflekeep=False, sparseflip=False):
         data, theta_gen, ll_gen = generate_data_and_write_to_h5(
             gen_model, data_file, args.no_data_points, compute_ll
         )
-
+        print('Log-likelihood of the generated data:', ll_gen)
+        np.save(output_directory +'/ll_gen.npy', ll_gen)
     # initialize model
     H = args.H if args.H is not None else args.H_gen
     W_init = (
@@ -140,10 +142,10 @@ def bars_test(shuffleforget=False, shufflekeep=False, sparseflip=False):
             parent_selection=args.selection,
             crossover=args.crossover,
             mutation='sparsity',
-            bitflip_frequency=1/args.H,
+            bitflip_frequency=2/args.H,
         )
     # define general hyperparameters of the experiment
-    exp_config = ExpConfig(batch_size=32, output=training_file)
+    exp_config = ExpConfig(batch_size=100, output=training_file)
     pprint("Initializing experiment")
     exp = Training(conf=exp_config, estep_conf=estep_conf, model=model, train_data_file=data_file)
 
@@ -205,4 +207,12 @@ def bars_test(shuffleforget=False, shufflekeep=False, sparseflip=False):
 if __name__ == "__main__":
     for i in range(30):
         print(f"------------------------Run {i + 1}----------------------------")
-        bars_test(sparseflip=True, shufflekeep=False) 
+        bars_test(sparseflip=True, shufflekeep=True, shuffleforget=False) # EVO_sf
+
+    for i in range(30):
+        print(f"------------------------Run {i + 1}----------------------------")
+        bars_test(sparseflip=False, shufflekeep=True, shuffleforget=False) # EVO_rf
+
+    # for i in range(30):
+    #     print(f"------------------------Run {i + 1}----------------------------")
+    #     bars_test(sparseflip=False, shufflekeep=False, shuffleforget=False) # EVO (nc)_rf
