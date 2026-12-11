@@ -340,7 +340,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
                         - W_s @ Lambda_s_W_s_sigma2inv / sigma2
                     )  # (D, D)
                     log_det_C_s_wo_last_term = (
-                        to.linalg.slogdet(Inv_Lambda_s)[1] + to.linalg.slogdet(Psi)[1]
+                        to.linalg.slogdet(Inv_Lambda_s.cpu())[1].to(Inv_Lambda_s.device) + to.linalg.slogdet(Psi.cpu())[1].to(Psi.device)
                     )  # matrix determinant lemma, last term added in log_joint (1,)
 
                     if use_storage:
@@ -407,7 +407,47 @@ class SSSC(Sampler, Optimized, Reconstructor):
         
         lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
         
-        log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
+        # log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
+        log_det_unique = to.linalg.slogdet(
+            Inv_Lambda_s_Psi_sigma2_unique.cpu()
+        )[1].to(data.device)
+
+        log_det_C_s_wo_last_term = log_det_unique[inverse].reshape(
+            states.shape[0], states.shape[1]
+        )
+        
+        # def batched_slogdet(x, batch_size=10000):
+        #     results = []
+
+        #     for i in range(0, x.shape[0], batch_size):
+        #         print(f"Processing chunk {i}:{i + batch_size}")
+
+        #         to.cuda.synchronize()
+
+        #         chunk = x[i:i + batch_size]
+
+        #         print("Shape:", chunk.shape)
+        #         print("Stride:", chunk.stride())
+        #         print("Contiguous:", chunk.is_contiguous())
+        #         print("Finite:", to.isfinite(chunk).all().item())
+        #         print("Synchronizing...")
+        #         to.cuda.synchronize()
+        #         print("Synchronization successful")
+
+        #         print("Running slogdet...")
+        #         result = to.linalg.slogdet(chunk.cpu())[1]
+        #         print("CPU slogdet successful")
+        #         result = to.linalg.slogdet(chunk.contiguous())[1]
+
+        #         to.cuda.synchronize()
+
+        #         results.append(result)
+
+        #     return to.cat(results, dim=0)
+        
+        # log_det_C_s_wo_last_term = batched_slogdet(
+        #     Inv_Lambda_s_Psi_sigma2.reshape(-1, 10, 10)
+        # ).reshape(2000, 1024)
 
         datapoint_norm_new = to.sum(data**2, dim=1)
         W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
@@ -532,7 +572,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
                         Lambda_s_W_s_sigma2inv,
                     ) = self._common_e_m_step_terms_nan(state)
 
-                log_det_Lambda_s[n,s] = to.linalg.slogdet(Lambda_s)[1]  # (1,)
+                log_det_Lambda_s[n,s] = to.linalg.slogdet(Lambda_s.cpu())[1].to(Lambda_s.device)  # (1,)
                 datapoint_norm = datapoint - W_s @ mus  # (D,)
 
                 batch_kappas[n, s] = (
@@ -571,7 +611,10 @@ class SSSC(Sampler, Optimized, Reconstructor):
             Lambda_s_W_s_sigma2inv,
         ) = self._common_e_m_step_terms_notnan(states=Kfloat)
     
-        log_det_Lambda_s = to.linalg.slogdet(Lambda_s)[1]  # (batch_size, S)
+        # log_det_Lambda_s = to.linalg.slogdet(Lambda_s)[1]  # (batch_size, S)
+        log_det_Lambda_s = to.linalg.slogdet(
+            Lambda_s.cpu()
+        )[1].to(Lambda_s.device)
         datapoint_norm = batch[:, None] - to.einsum("nsdh,h->nsd", W_s, mus)  # (batch_size, S, D)
     
         batch_kappas = mus[None, None] + to.einsum("nshd,nsd->nsh", Lambda_s_W_s_sigma2inv, datapoint_norm)  # (batch_size, S, H)
@@ -667,7 +710,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
         
         # entropy of slab variable
         H = Psi.shape[-1]
-        entropy_slab = H * (self._log2pi + 1.0) + to.linalg.slogdet(Psi)[1]
+        entropy_slab = H * (self._log2pi + 1.0) + to.linalg.slogdet(Psi.cpu())[1].to(Psi.device)
         entropy_slab *= 0.5
         
         # entropy of observable variable
@@ -716,7 +759,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
         
         Inv_Psi = Inv_Psi.to(self._precision)
         
-        elbo_slab = -0.5 * H * self._log2pi - 0.5 * to.linalg.slogdet(Psi)[1]
+        elbo_slab = -0.5 * H * self._log2pi - 0.5 * to.linalg.slogdet(Psi.cpu())[1].to(Psi.device)
         elbo_slab -= 0.5 * to.trace(Inv_Psi @ xpt_zzT)
         elbo_slab += to.dot(xpt_z, Inv_Psi @ mus)
         elbo_slab -= 0.5 * to.dot(mus, Inv_Psi @ mus)
