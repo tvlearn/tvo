@@ -26,14 +26,14 @@ bars_parser.add_argument(
     "--bar_amp",
     type=float,
     help="Bar amplitude",
-    default=1.0,
+    default=5.0,
 )
 
 bars_parser.add_argument(
     "--no_data_points",
     type=int,
     help="Number of datapoints",
-    default=500,
+    default=2000,
 )
 
 nor_parser = argparse.ArgumentParser(add_help=False)
@@ -114,7 +114,7 @@ variational_parser.add_argument(
     "--Ksize",
     type=int,
     help="Size of the K sets (i.e., S=|K|)",
-    default=10,
+    default=20,
 )
 
 variational_parser.add_argument(
@@ -159,7 +159,7 @@ experiment_parser.add_argument(
     "--no_epochs",
     type=int,
     help="Number of epochs to train",
-    default=40,
+    default=50,
 )
 
 

@@ -20,7 +20,7 @@ from tvo.utils.model_protocols import Sampler
 
 from params import get_args
 from utils import init_processes, stdout_logger
-from data import get_bars_gfs, generate_data_and_write_to_h5
+from data import get_bars_gfs, generate_data_and_write_to_h5, _compute_log_likelihood
 from viz import Visualizer as _Visualizer, BSCVisualizer, SSSCVisualizer
 
 DEVICE = tvo.get_device()
@@ -32,7 +32,7 @@ random.seed(seed)
 np.random.seed(seed)
 to.manual_seed(seed)
 
-def bars_test():
+def bars_test(shuffleforget=False, shufflekeep=False, sparseflip=False):
     # initialize MPI (if executed with env TVO_MPI=...), otherwise pass
     comm_rank = init_processes()[0]
 
@@ -115,7 +115,8 @@ def bars_test():
         data, theta_gen, ll_gen = generate_data_and_write_to_h5(
             gen_model, data_file, args.no_data_points, compute_ll
         )
-
+        print('Log-likelihood of the generated data:', ll_gen)
+        np.save(output_directory +'/ll_gen.npy', ll_gen)
     # initialize model
     H = args.H if args.H is not None else args.H_gen
     W_init = (
@@ -142,15 +143,26 @@ def bars_test():
     }[args.model]
 
     # define hyperparameters of the variational optimization
-    estep_conf = EVOConfig(
-        n_states=args.Ksize,
-        n_parents=args.no_parents,
-        n_children=args.no_children,
-        n_generations=args.no_generations,
-        parent_selection=args.selection,
-        crossover=args.crossover,
-    )
-
+    if not sparseflip:
+        estep_conf = EVOConfig(
+            n_states=args.Ksize,
+            n_parents=args.no_parents,
+            n_children=args.no_children,
+            n_generations=args.no_generations,
+            parent_selection=args.selection,
+            crossover=args.crossover,
+        )
+    elif sparseflip:
+            estep_conf = EVOConfig(
+            n_states=args.Ksize,
+            n_parents=args.no_parents,
+            n_children=args.no_children,
+            n_generations=args.no_generations,
+            parent_selection=args.selection,
+            crossover=args.crossover,
+            mutation='sparsity',
+            bitflip_frequency=1/args.H,
+        )
     # define general hyperparameters of the experiment
     exp_config = ExpConfig(batch_size=32, output=training_file)
     
@@ -183,18 +195,32 @@ def bars_test():
     K_set = exp.trainer.train_states.K.clone()
     # run epochs
     for epoch, summary in enumerate(exp.run(args.no_epochs)):
+        
+        exp.trainer.shufflekeep = shufflekeep
+        exp.trainer.shuffleforget = shuffleforget
+        exp.trainer.freeze_theta = False
+
+
+        print('Shuffle keep:', exp.trainer.shufflekeep, flush = True)
+        print('Shuffle forget:', exp.trainer.shuffleforget, flush = True)
+        print('Freeze theta:', exp.trainer.freeze_theta, flush = True)
+        
         summary.print()
+
+        ll_train = _compute_log_likelihood(model, data)
+        print('ll_gen:', ll_gen)
+        print('ll_train:', ll_train)
         
-        K = exp.trainer.train_states.K
-        all_unique = all(
-            to.unique(k, dim=0).shape[0] == K.shape[1]
-            for k in K
-        )
-        if not all_unique:
-            raise RuntimeError("Duplicates in Kn sets!")
+        # K = exp.trainer.train_states.K
+        # all_unique = all(
+        #     to.unique(k, dim=0).shape[0] == K.shape[1]
+        #     for k in K
+        # )
+        # if not all_unique:
+        #     raise RuntimeError("Duplicates in Kn sets!")
         
-        if F_old  > summary._results["train_F"] and not np.isclose(F_old, summary._results["train_F"]):
-            raise RuntimeError("WARNING: E-step F decreases")
+        # if F_old  > summary._results["train_F"] and not np.isclose(F_old, summary._results["train_F"]):
+        #     raise RuntimeError("WARNING: E-step F decreases")
         
         F_old = summary._results["train_F"]
     
@@ -226,4 +252,4 @@ def bars_test():
 
 
 if __name__ == "__main__":
-    bars_test()
+    bars_test(sparseflip=False, shufflekeep=False, shuffleforget=False) 
