@@ -8,6 +8,8 @@ import torch as to
 from itertools import combinations
 from typing import Callable, Tuple, Optional
 from torch import Tensor
+from itertools import combinations
+from functools import lru_cache
 
 import tvo
 from tvo.utils import get
@@ -32,6 +34,7 @@ class EVOVariationalStates(TVOVariationalStates):
         crossover: bool = False,
         bitflip_frequency: float = None,
         K_init_file: str = None,
+        shufflekeep: bool = False,
     ):
         """Evolutionary Variational Optimization class.
 
@@ -77,7 +80,8 @@ class EVOVariationalStates(TVOVariationalStates):
         )
         super().__init__(conf)
 
-    def update(self, idx: Tensor, batch: Tensor, model: Trainable) -> int:
+    # def update(self, idx: Tensor, batch: Tensor, model: Trainable) -> int:
+    def update(self, idx: Tensor, batch: Tensor, model: Trainable, shufflekeep: bool) -> int:
         if isinstance(model, Optimized):
             lpj_fn = model.log_pseudo_joint
             sort_by_lpj = model.sorted_by_lpj
@@ -108,6 +112,7 @@ class EVOVariationalStates(TVOVariationalStates):
             mutation=mutation,
             sparsity=model.theta["pies"].mean() if "sparseflip" in mutation else None,
             p_bf=self.config.get("p_bf"),
+            shufflekeep=shufflekeep,
         )
 
         return update_states_for_batch(
@@ -126,6 +131,7 @@ def evolve_states(
     mutation: str = "cross_randflip",
     sparsity: Optional[float] = None,
     p_bf: Optional[float] = None,
+    shufflekeep:bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """
     Take old variational states states (N,K,H) with lpj values (N,K) and
@@ -205,10 +211,30 @@ def evolve_states(
         new_lpj[:, gen_idx] = lpj_fn(new_states[:, gen_idx].to(device=tvo.get_device())).to(
             device="cpu"
         )
+    if shufflekeep == True:
+        # print('shuffling new states before select states ... ...', flush=True)
+        # decoy = new_states 
+        N, S, H = new_states.shape
+        random_keys = to.rand(1, H, S, device=new_states.device)
+        perm_1_H_S = to.argsort(random_keys, dim=2) # generate permutation for each latent unit h
+        single_perm = perm_1_H_S.transpose(1, 2) 
+        perm = single_perm.expand(N, S, H) # same permutation for all N
+        new_states_ = new_states.gather(1, perm)
+        # compute lpj for shuffuled states
+        # new_lpj_ = model.log_pseudo_joint(batch, new_states_)
+        new_lpj_ = lpj_fn(new_states_)
+    
+        new_states__ = to.cat((new_states, new_states_), dim=1)
+        new_lpj__ = to.cat((new_lpj, new_lpj_), dim=1)
+    else:
+        new_states__ = new_states
+        new_lpj__ = new_lpj
 
-    set_redundant_lpj_to_low(new_states, new_lpj, states)
+    # set_redundant_lpj_to_low(new_states, new_lpj, states)
+    new_lpj__ = set_redundant_lpj_to_low(new_states__, new_lpj__, states)
 
-    return new_states, new_lpj
+    # return new_states, new_lpj
+    return new_states__, new_lpj__
 
 
 def get_n_new_states(mutation: str, n_parents: int, n_children: int, n_gen: int) -> int:
@@ -331,54 +357,84 @@ def batch_sparseflip(
     return children
 
 
-# TODO probably to be made a cython helper function for performance
-def _fill_crossed_idxs_for_batch(
-    parent_pairs, crossed_idxs, parent1_starts, cutting_points_1, cutting_points_2, parent2_ends
-):
-    n_pairs = parent_pairs.shape[0]
-    N = parent1_starts.shape[0]
-    for n in range(N):
-        for pp_idx in range(n_pairs):
-            parent1, parent2 = parent_pairs[pp_idx]
-            o1 = parent1_starts[n, pp_idx]
-            o2 = cutting_points_1[n, pp_idx]
-            o3 = cutting_points_2[n, pp_idx]
-            o4 = parent2_ends[n, pp_idx]
-            crossed_idxs[n, o1:o2] = parent1
-            crossed_idxs[n, o2:o3] = parent2
-            crossed_idxs[n, o3:o4] = parent1
+# # TODO probably to be made a cython helper function for performance
+# def _fill_crossed_idxs_for_batch(
+#     parent_pairs, crossed_idxs, parent1_starts, cutting_points_1, cutting_points_2, parent2_ends
+# ):
+#     n_pairs = parent_pairs.shape[0]
+#     N = parent1_starts.shape[0]
+#     for n in range(N):
+#         for pp_idx in range(n_pairs):
+#             parent1, parent2 = parent_pairs[pp_idx]
+#             o1 = parent1_starts[n, pp_idx]
+#             o2 = cutting_points_1[n, pp_idx]
+#             o3 = cutting_points_2[n, pp_idx]
+#             o4 = parent2_ends[n, pp_idx]
+#             crossed_idxs[n, o1:o2] = parent1
+#             crossed_idxs[n, o2:o3] = parent2
+#             crossed_idxs[n, o3:o4] = parent1
 
 
-def batch_cross(parents: Tensor) -> Tensor:
-    """For each datapoint, each pair of parents is crossed generating two children.
+# def batch_cross(parents: Tensor) -> Tensor:
+#     """For each datapoint, each pair of parents is crossed generating two children.
 
-    :param parents: Tensor with shape (N, n_parents, H)
-    :returns: Tensor with shape (N, n_parents*(n_parents - 1), H)
+#     :param parents: Tensor with shape (N, n_parents, H)
+#     :returns: Tensor with shape (N, n_parents*(n_parents - 1), H)
 
-    The crossover is performed by selecting a "cut point" and switching the
-    """
-    N, n_parents, H = parents.shape
-    parent_pairs = np.array(list(combinations(range(n_parents), 2)), dtype=np.int64)
-    n_pairs = parent_pairs.shape[0]
-    cutting_points = np.random.randint(low=1, high=H, size=(N, n_pairs))
-    n_children = n_pairs * 2  # will produce 2 children per pair
+#     The crossover is performed by selecting a "cut point" and switching the
+#     """
+#     N, n_parents, H = parents.shape
+#     parent_pairs = np.array(list(combinations(range(n_parents), 2)), dtype=np.int64)
+#     n_pairs = parent_pairs.shape[0]
+#     cutting_points = np.random.randint(low=1, high=H, size=(N, n_pairs))
+#     n_children = n_pairs * 2  # will produce 2 children per pair
 
-    # The next lines build (N, n_children, H) indexes that swap
-    # parent elements to produce the desired crossover.
-    crossed_idxs = np.empty((N, n_children * H), dtype=np.int64)
-    parent_pair_idxs = np.arange(n_pairs)
-    parent1_starts = np.tile(parent_pair_idxs * (2 * H), (N, 1))  # (N, n_children * H)
-    cutting_points_1 = parent1_starts + cutting_points
-    cutting_points_2 = cutting_points_1 + H
-    parent2_ends = parent1_starts + 2 * H
-    _fill_crossed_idxs_for_batch(
-        parent_pairs, crossed_idxs, parent1_starts, cutting_points_1, cutting_points_2, parent2_ends
+#     # The next lines build (N, n_children, H) indexes that swap
+#     # parent elements to produce the desired crossover.
+#     crossed_idxs = np.empty((N, n_children * H), dtype=np.int64)
+#     parent_pair_idxs = np.arange(n_pairs)
+#     parent1_starts = np.tile(parent_pair_idxs * (2 * H), (N, 1))  # (N, n_children * H)
+#     cutting_points_1 = parent1_starts + cutting_points
+#     cutting_points_2 = cutting_points_1 + H
+#     parent2_ends = parent1_starts + 2 * H
+#     _fill_crossed_idxs_for_batch(
+#         parent_pairs, crossed_idxs, parent1_starts, cutting_points_1, cutting_points_2, parent2_ends
+#     )
+#     crossed_idxs = crossed_idxs.reshape(N, n_children, H)
+
+#     children = parents[np.arange(N)[:, None, None], crossed_idxs, np.arange(H)[None, None, :]]
+#     return children
+@lru_cache(maxsize=None)
+def get_parent_pairs(n_parents):
+    return to.tensor(
+        list(combinations(range(n_parents), 2)),
+        dtype=to.long,
     )
-    crossed_idxs = crossed_idxs.reshape(N, n_children, H)
 
-    children = parents[np.arange(N)[:, None, None], crossed_idxs, np.arange(H)[None, None, :]]
+def batch_cross(parents):
+    """
+    parents: Tensor of shape (N, n_parents, H)
+    returns:
+    Tensor of shape (N, n_parents*(n_parents-1), H)
+    """
+
+    N, n_parents, H = parents.shape
+    device = parents.device
+
+    parent_pairs = get_parent_pairs(n_parents).to(device)
+    n_pairs = parent_pairs.shape[0]
+    cuts = to.randint(1, H, (N, n_pairs), device=device)
+    pair1 = parent_pairs[:, 0]
+    pair2 = parent_pairs[:, 1]
+    p1 = parents[:, pair1, :]
+    p2 = parents[:, pair2, :]
+    mask = to.arange(H, device=device).view(1, 1, H) < cuts.unsqueeze(-1)
+    child1 = to.where(mask, p1, p2)
+    child2 = to.where(mask, p2, p1)
+    children = to.empty((N, 2 * n_pairs, H), dtype=parents.dtype, device=device)
+    children[:, 0::2] = child1
+    children[:, 1::2] = child2
     return children
-
 
 def batch_cross_randflip(
     parents: Tensor, n_children: int, sparsity: float = None, p_bf: float = None
