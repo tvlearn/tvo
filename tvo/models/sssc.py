@@ -407,7 +407,6 @@ class SSSC(Sampler, Optimized, Reconstructor):
         
         lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
         
-        # log_det_C_s_wo_last_term = to.linalg.slogdet(Inv_Lambda_s_Psi_sigma2)[1]  # (batch_size, S)
         log_det_unique = to.linalg.slogdet(
             Inv_Lambda_s_Psi_sigma2_unique.cpu()
         )[1].to(data.device)
@@ -415,39 +414,6 @@ class SSSC(Sampler, Optimized, Reconstructor):
         log_det_C_s_wo_last_term = log_det_unique[inverse].reshape(
             states.shape[0], states.shape[1]
         )
-        
-        # def batched_slogdet(x, batch_size=10000):
-        #     results = []
-
-        #     for i in range(0, x.shape[0], batch_size):
-        #         print(f"Processing chunk {i}:{i + batch_size}")
-
-        #         to.cuda.synchronize()
-
-        #         chunk = x[i:i + batch_size]
-
-        #         print("Shape:", chunk.shape)
-        #         print("Stride:", chunk.stride())
-        #         print("Contiguous:", chunk.is_contiguous())
-        #         print("Finite:", to.isfinite(chunk).all().item())
-        #         print("Synchronizing...")
-        #         to.cuda.synchronize()
-        #         print("Synchronization successful")
-
-        #         print("Running slogdet...")
-        #         result = to.linalg.slogdet(chunk.cpu())[1]
-        #         print("CPU slogdet successful")
-        #         result = to.linalg.slogdet(chunk.contiguous())[1]
-
-        #         to.cuda.synchronize()
-
-        #         results.append(result)
-
-        #     return to.cat(results, dim=0)
-        
-        # log_det_C_s_wo_last_term = batched_slogdet(
-        #     Inv_Lambda_s_Psi_sigma2.reshape(-1, 10, 10)
-        # ).reshape(2000, 1024)
 
         datapoint_norm_new = to.sum(data**2, dim=1)
         W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
