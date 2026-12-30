@@ -10,6 +10,18 @@ from tvo.utils.model_protocols import Sampler, Optimized, Reconstructor
 from tvo.utils.parallel import broadcast, all_reduce, pprint
 from tvo.variational.TVOVariationalStates import TVOVariationalStates
 from tvo.variational._utils import mean_posterior
+import time
+def benchmark(label, fn, print_=False):
+    to.cuda.synchronize()
+    start = time.perf_counter()
+
+    result = fn()
+
+    to.cuda.synchronize()
+    elapsed = time.perf_counter() - start
+    if print_:
+        print(f"{label}: {elapsed:.4f} seconds")
+    return result
 
 
 def _get_hash(x: to.Tensor) -> int:
@@ -26,7 +38,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
         Psi_init: to.Tensor = None,
         pies_init: to.Tensor = None,
         use_storage: bool = True,
-        precision: to.dtype = to.float64,
+        precision: to.dtype = to.float32,
     ):
         """Spike-And-Slab Sparse Coding (SSSC) model.
 
@@ -56,8 +68,6 @@ class SSSC(Sampler, Optimized, Reconstructor):
         self._theta["mus"] = self._init_mus(mus_init)
         self._theta["Psi"] = self._init_Psi(Psi_init)
         self._theta["pies"] = self._init_pies(pies_init)
-        
-        # self._elbo_old = to.tensor([-to.inf])
 
         self._log2pi = to.log(to.tensor([2.0 * MATH_PI], dtype=precision, device=device))
 
@@ -84,6 +94,58 @@ class SSSC(Sampler, Optimized, Reconstructor):
             precision=precision,
             device=device,
         )
+        self._terms = None
+    
+    def _prepare_theta_terms(self):
+        if self._terms is None:
+            W, Psi = self.theta["W"], self.theta["Psi"]
+            Psi = 0.5 * (Psi + Psi.T)
+            L, info = to.linalg.cholesky_ex(Psi)
+            assert not info.any(), "Psi not positive definite"
+            self._terms = dict(
+                WtW=W.T @ W,
+                L=L,
+                logdet_Psi=2.0 * to.log(L.diagonal()).sum(),
+            )
+        return self._terms
+    def _state_terms(self, data, states):
+        W, mus, Psi = self.theta["W"], self.theta["mus"], self.theta["Psi"]
+        sigma2 = self.theta["sigma2"]
+        N, S, H = states.shape
+        s = states.to(self.precision)
+
+        A = max(int(states.sum(-1).max()), 1)
+        m, idx = s.topk(A, dim=-1)                 # (N,S,A), m=0 marks padding
+        mm = m[..., :, None] * m[..., None, :]
+        rows, cols = idx[..., :, None], idx[..., None, :]
+
+        G = W.t() @ W
+        G_A = G[rows, cols] * mm                   # (N,S,A,A)
+        Psi_A = Psi[rows, cols] * mm
+        M = G_A @ Psi_A + sigma2 * to.eye(A, dtype=s.dtype, device=s.device)
+        LU, piv = to.linalg.lu_factor(M)
+
+        b_A = (data @ W).gather(1, idx.reshape(N, -1)).reshape(N, S, A) * m
+        mu_A = mus[idx] * m
+        Gmu = (G_A @ mu_A[..., None]).squeeze(-1)
+        v = b_A - Gmu
+        Minv_v = to.linalg.lu_solve(LU, piv, v[..., None]).squeeze(-1)
+        logdet = LU.diagonal(dim1=-2, dim2=-1).abs().log().sum(-1) + (H - A) * sigma2.log()
+        return s, m, idx, mm, G_A, Psi_A, LU, piv, b_A, mu_A, Gmu, v, Minv_v, logdet
+    # def _state_terms(self, states):
+    #     t = self._prepare_theta_terms()
+    #     sigma2 = self.theta["sigma2"]
+    #     N, S, H = states.shape
+    #     uniq, inv = to.unique(states.reshape(-1, H), dim=0, return_inverse=True)
+    #     Ku = uniq.to(self.precision)
+    #     A_u = Ku[:, :, None] * Ku[:, None, :] * t["WtW"]          # W_s^T W_s, (U,H,H)
+    #     L = t["L"]
+    #     Q_u = self._eyeH + (L.T @ A_u @ L) / sigma2               # (U,H,H), SPD
+    #     Lq, info = to.linalg.cholesky_ex(Q_u)
+    #     assert not info.any(), "Cholesky of Q failed"             # keep while debugging
+    #     Lam_u = L @ to.cholesky_inverse(Lq) @ L.T                 # Lambda_s
+    #     logdetQ_u = 2.0 * to.log(Lq.diagonal(dim1=-2, dim2=-1)).sum(-1)
+    #     return A_u, Lam_u, logdetQ_u, inv.reshape(N, S)
 
     def _init_W(self, init: Optional[to.Tensor]):
         D, H = self.shape
@@ -157,13 +219,16 @@ class SSSC(Sampler, Optimized, Reconstructor):
         )
         Wbar = to.einsum("dh,nh->nd", (self.theta["W"], hidden_state * Z.sample((N,))))
 
-        Y = to.distributions.multivariate_normal.MultivariateNormal(
-            loc=Wbar,
-            covariance_matrix=self.theta["sigma2"]
-            * to.eye(D, dtype=self.theta["W"].dtype, device=get_device()),
-        )
 
-        return (Y.sample(), hidden_state) if must_return_hidden_state else Y.sample()
+        sigma2 = self.theta["sigma2"]
+
+        Y_sample = Wbar + to.sqrt(sigma2) * to.randn_like(Wbar)
+
+        return (
+            (Y_sample, hidden_state)
+            if must_return_hidden_state
+            else Y_sample
+        )
 
 
     def _common_e_m_step_terms_nan(
@@ -206,7 +271,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
     def _common_e_m_step_terms_notnan(
         self, states: to.Tensor
     ) -> Tuple[to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor]:
-        Kfloat = states.to(dtype=self.precision)
+        Kfloat = states.to(dtype=self.precision, device=get_device())
         
         W, mus, Psi, sigma2 = (
             self.theta["W"].clone(),
@@ -214,7 +279,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
             self.theta["Psi"].clone(),
             self.theta["sigma2"].clone(),
         )
-        
+
         W_s = W[None, None] * Kfloat[:, :, None]  # (batch_size, S, D, H)
         
         try:
@@ -245,7 +310,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
     def _common_e_m_step_terms_notnan_unique(
         self, states: to.Tensor
     ) -> Tuple[to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor, to.Tensor]:
-        Kfloat = states.to(dtype=self.precision)
+        Kfloat = states.to(dtype=self.precision, device=get_device())
         
         W, mus, Psi, sigma2 = (
             self.theta["W"].clone(),
@@ -366,81 +431,15 @@ class SSSC(Sampler, Optimized, Reconstructor):
 
         return lpj
 
-    def _lpj_fn_notnan(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
-        precision = self.precision
-
-        sigma2, _pies = (
-            self.theta["sigma2"].clone(),
-            self.theta["pies"].clone(),
-        )
-        pies = _pies.clamp(1e-2, 1.0 - 1e-2)
-        Kfloat = states.to(dtype=precision)
-        H = self.shape[1]
-
-        #self._check_if_storage_reliable(incomplete=to.isnan(data).any(), batch_size=batch_size)
-        use_storage = False#self._use_storage
-
-        states_flat = states.reshape(-1, H)
-        unique_states, inverse = to.unique(
-            states_flat,
-            dim=0,
-            return_inverse=True,
-        )
-        
-        (
-            W_s,
-            mus,
-            _,
-            Inv_Lambda_s_Psi_sigma2,
-            Lambda_s,
-            Lambda_s_W_s_sigma2inv,
-        ) = self._common_e_m_step_terms_notnan(states=states)
-        
-        (
-            W_s_unique,
-            _,
-            _,
-            Inv_Lambda_s_Psi_sigma2_unique,
-            Lambda_s_unique,
-            Lambda_s_W_s_sigma2inv_unique,
-        ) = self._common_e_m_step_terms_notnan_unique(states=unique_states)
-        
-        lpj = Kfloat @ to.log(pies / (1.0 - pies))  # initial allocation, (N, S)
-        
-        log_det_unique = to.linalg.slogdet(
-            Inv_Lambda_s_Psi_sigma2_unique.cpu()
-        )[1].to(data.device)
-
-        log_det_C_s_wo_last_term = log_det_unique[inverse].reshape(
-            states.shape[0], states.shape[1]
-        )
-
-        datapoint_norm_new = to.sum(data**2, dim=1)
-        W_s_T_x_new = W_s.transpose(-1, -2) @ data[:, None, :, None]
-        Lambda_s_W_s_T_x_new = Lambda_s @ W_s_T_x_new
-        W_s_T_W_s_new = W_s.transpose(-1, -2) @ W_s
-        W_s_T_W_s_mus_new = to.sum(W_s_T_W_s_new * mus, dim=-1)
-        
-        mahalanobis_alpha_new = - to.sum(W_s_T_x_new * Lambda_s_W_s_T_x_new, dim=-2).squeeze(-1) / sigma2
-        mahalanobis_alpha_new += datapoint_norm_new[:, None]
-        mahalanobis_alpha_new /= sigma2
-        
-        mahalanobis_beta_new = - to.sum(W_s_T_W_s_mus_new * Lambda_s_W_s_T_x_new.squeeze(-1), dim=-1) / sigma2
-        mahalanobis_beta_new += to.sum(W_s_T_x_new.squeeze() * mus, dim=-1)
-        mahalanobis_beta_new /= sigma2
-        
-        mahalanobis_gamma_new = - to.sum(W_s_T_W_s_mus_new * (Lambda_s @ W_s_T_W_s_mus_new[..., None]).squeeze(-1), dim=-1) / sigma2
-        mahalanobis_gamma_new += to.sum(W_s_T_W_s_mus_new * mus, dim=-1)
-        mahalanobis_gamma_new /= sigma2
-        
-        mahalanobis_new = mahalanobis_alpha_new - 2.0 *  mahalanobis_beta_new + mahalanobis_gamma_new
-            
-        lpj -= 0.5 * (
-            log_det_C_s_wo_last_term
-            + mahalanobis_new
-        )
-
-        return lpj
+    def _lpj_fn_notnan(self, data, states):
+        s, m, idx, mm, G_A, Psi_A, LU, piv, b_A, mu_A, Gmu, v, Minv_v, logdet = \
+            self._state_terms(data, states)
+        r2 = (data**2).sum(-1)[:, None] - 2 * (mu_A * b_A).sum(-1) + (mu_A * Gmu).sum(-1)
+        u = (Psi_A @ Minv_v[..., None]).squeeze(-1)
+        maha = (r2 - (v * u).sum(-1)) / self.theta["sigma2"]
+        pies = self.theta["pies"].clamp(1e-2, 1 - 1e-2)
+        return s @ to.log(pies / (1 - pies)) - 0.5 * (logdet + maha)
+    
     
     def _lpj_fn(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
         """
@@ -449,9 +448,10 @@ class SSSC(Sampler, Optimized, Reconstructor):
         notnan = to.logical_not(to.isnan(data))
         
         if notnan.all():
-            return self._lpj_fn_notnan(data=data, states=states)
+            return benchmark("likelihood_notnan", lambda: self._lpj_fn_notnan(data=data, states=states))
+            # return self._lpj_fn_notnan(data=data, states=states)
         else:
-            return self._lpj_fn_nan(data=data, states=states)
+            return benchmark("likelihood", lambda: self._lpj_fn_nan(data=data, states=states))
         
 
     def log_pseudo_joint(self, data: to.Tensor, states: to.Tensor) -> to.Tensor:
@@ -564,7 +564,7 @@ class SSSC(Sampler, Optimized, Reconstructor):
     ):
 
         lpj = states.lpj[idx]
-        Kfloat = states.K[idx].to(dtype=lpj.dtype)
+        Kfloat = states.K[idx].to(dtype=lpj.dtype, device=get_device())
 
         use_storage = False #self._use_storage and self._storage is not None and len(self._storage) > 0
 
@@ -593,15 +593,53 @@ class SSSC(Sampler, Optimized, Reconstructor):
             batch_Lambdas_plus_kappas_kappasT,
         )
         
-    def update_param_batch(
-        self,
-        idx: to.Tensor,
-        batch: to.Tensor,
-        states: TVOVariationalStates,
-        **kwargs: Dict[str, Any],
-    ) -> None:
+
+    def _update_param_batch_full(
+            self, idx: to.Tensor, batch: to.Tensor, states: TVOVariationalStates
+        ) -> None:
+            (s, m, state_idx, mm, G_A, Psi_A, LU, piv,
+            b_A, mu_A, Gmu, v, Minv_v, logdet) = self._state_terms(batch, states.K[idx])
+
+            Psi, mus, sigma2 = self.theta["Psi"], self.theta["mus"], self.theta["sigma2"]
+            N, S, H = s.shape
+            lpj = states.lpj[idx].to(self.precision)
+            q = to.softmax(lpj, dim=-1)  # (N,S)
+
+            kappa = mus + to.einsum("nsah,nsa->nsh", Psi[state_idx] * m[..., None], Minv_v)
+            T = to.linalg.lu_solve(LU, piv, G_A)
+            flat = (state_idx[..., :, None] * H + state_idx[..., None, :]).reshape(-1)
+
+            def scatter(X):
+                out = to.zeros(H * H, dtype=s.dtype, device=s.device)
+                out.index_add_(0, flat, (q[..., None, None] * X * mm).reshape(-1))
+                return out.reshape(H, H)
+
+            k_A = kappa.gather(-1, state_idx) * m
+            sum_zzT = N * Psi - Psi @ scatter(T) @ Psi
+            sum_zzT += to.einsum("ns,nsh,nsk->hk", q, kappa, kappa)
+            sum_szszT = scatter(Psi_A - Psi_A @ T @ Psi_A + k_A[..., :, None] * k_A[..., None, :])
+            sum_sz = to.einsum("ns,nsh,nsh->nh", q, s, kappa)  # (N,H)
+            log_det_Lambda = H * sigma2.log() + to.linalg.slogdet(Psi.cpu())[1].to(Psi.device) - logdet  # (N,S)
+
+            self._my_sum_xpt_s.add_(to.einsum("ns,nsh->h", q, s))
+            self._my_sum_xpt_z.add_(to.einsum("ns,nsh->h", q, kappa))
+            self._my_sum_xpt_sz.add_(sum_sz.sum(0))
+            self._my_sum_xpt_szszT.add_(sum_szszT)
+            self._my_sum_xpt_zzT.add_(sum_zzT)
+            self._my_sum_y_szT.add_(batch.t() @ sum_sz)
+            self._my_sum_diag_yyT.add_((batch**2).sum(0))
+            self._my_N.add_(N)
+            self._my_sum_xpt_log_det_Lambda_s.add_((q * log_det_Lambda).sum())
+            self._my_sum_xpt_lpj.add_((q * lpj).sum())
+            self._my_sum_log_sum_exp.add_(to.logsumexp(lpj, dim=-1).sum())
+    
+    def update_param_batch(self, idx, batch, states, **kwargs) -> None:
+        if not to.isnan(batch).any():
+            self._update_param_batch_full(idx, batch, states)
+            return
+            
         lpj = states.lpj[idx]
-        Kfloat = states.K[idx].to(dtype=lpj.dtype)
+        Kfloat = states.K[idx].to(dtype=lpj.dtype, device=get_device())
         batch_size = Kfloat.shape[0]
         
         notnan = to.logical_not(to.isnan(batch))
@@ -804,22 +842,6 @@ class SSSC(Sampler, Optimized, Reconstructor):
 
         self._counter_sigma += 1
         
-        # For Jan's project
-        # compute elbo and entropy sum after M-step
-        # elbo = self._compute_elbo(theta=theta)
-        # entropy_sum = self._compute_entropies(theta=theta)
-        
-        # print("Entropy sum:       ", entropy_sum)
-        # print("ELBO:              ", elbo)
-        # print("diff:              ", elbo - entropy_sum)
-        
-        # # ensure that elbo is non-decreasing
-        # if self._elbo_old  > elbo and not to.isclose(self._elbo_old, elbo):
-        #     print("WARNING: M-step ELBO decreases")
-        #     breakpoint()
-        
-        # self._elbo_old = elbo.clone()
-        
         self._my_sum_y_szT[:] = 0.0
         self._my_sum_xpt_szszT[:] = 0.0
         self._my_sum_xpt_s[:] = 0.0
@@ -836,62 +858,117 @@ class SSSC(Sampler, Optimized, Reconstructor):
             assert self._storage is not None
             self._storage.clear()
             
-
-    def data_estimator(
-        self,
-        idx: to.Tensor,
-        batch: to.Tensor,
-        states: TVOVariationalStates,
+    def _posterior_mean_active(
+        self, datapoint: to.Tensor, state: to.Tensor, obs: to.Tensor
     ) -> to.Tensor:
-        """Estimator used for data reconstruction. Data reconstruction can only be supported
-        by a model if it implements this method. The estimator to be implemented is defined
-        as follows:""" r"""
-        :math:`\\langle \langle y_d \rangle_{p(y_d|\vec{s},\Theta)} \rangle_{q(\vec{s}|\mathcal{K},\Theta)}`  # noqa
-        """
-        # TODO Find solution to avoid redundant computations in `data_estimator` and
-        # `log_pseudo_joint`
-        precision = self.precision
-        lpj = states.lpj[idx]
-        K = states.K[idx]
-        batch_size, S, H = K.shape
-        Kbool = K.to(dtype=to.bool)
-        W = self.theta["W"]
-        use_storage = self._use_storage and self._storage is not None and len(self._storage) > 0
+        """Posterior mean of the active slabs, using only the observed dimensions."""
+        W_s = self.theta["W"][obs][:, state]        # (D_obs, |state|)
+        Psi_s = self.theta["Psi"][state][:, state]
+        mus_s = self.theta["mus"][state]
 
-        notnan = to.logical_not(to.isnan(batch))
+        eye = to.eye(mus_s.numel(), dtype=W_s.dtype, device=W_s.device)
+        M = W_s.t() @ W_s @ Psi_s + self.theta["sigma2"] * eye
+        residual = datapoint[obs] - W_s @ mus_s
+        return mus_s + Psi_s @ to.linalg.solve(M, W_s.t() @ residual)
 
-        batch_kappas = to.zeros((batch_size, S, H), dtype=precision, device=get_device())
-        for n in range(batch_size):
-            for s in range(S):
-                state = Kbool[n, s]
-                if state.sum() == 0:
-                    continue
-                hsh = _get_hash(state)
+    def data_estimator(self, idx, batch, states) -> to.Tensor:
+        W, Psi = self.theta["W"], self.theta["Psi"]
+        K = states.K[idx].to(dtype=self.precision, device=batch.device)
+        N, S, H = K.shape
 
-                datapoint_notnan = batch[n][notnan[n]]
+        A = max(int(K.sum(-1).max()), 1)
+        m, ai = K.topk(A, dim=-1)  # active units, m=0 marks padding
+        mm = m[..., :, None] * m[..., None, :]
+        rows, cols = ai[..., :, None], ai[..., None, :]
 
-                if use_storage:
-                    assert self._storage is not None
-                    assert hsh in self._storage
-                    W_s, mus_s, Lambda_s_W_s_sigma2inv = (
-                        self._storage[hsh]["W_s"],
-                        self._storage[hsh]["mus_s"],
-                        self._storage[hsh]["Lambda_s_W_s_sigma2inv"],
-                    )
-                else:
-                    (
-                        W_s,
-                        mus_s,
-                        _,
-                        _,
-                        _,
-                        Lambda_s_W_s_sigma2inv,
-                    ) = self._common_e_m_step_terms_nan(state, notnan[n])
+        obs = (~to.isnan(batch)).to(self.precision)
+        G = to.einsum("nd,dh,dk->nhk", obs, W, W)  # (N,H,H)
+        n = to.arange(N, device=batch.device)[:, None, None, None]
+        G_A = G[n, rows, cols] * mm
+        Psi_A = Psi[rows, cols] * mm
+        mu_A = self.theta["mus"][ai] * m
+        b = to.nan_to_num(batch) @ W
+        b_A = b.gather(1, ai.reshape(N, -1)).reshape(N, S, A) * m
 
-                datapoint_norm = datapoint_notnan - W_s @ mus_s  # (D,)
+        eye = to.eye(A, dtype=self.precision, device=batch.device)
+        M = G_A @ Psi_A + self.theta["sigma2"] * eye
+        v = b_A - (G_A @ mu_A[..., None]).squeeze(-1)
+        kappa_A = mu_A + (Psi_A @ to.linalg.solve(M, v[..., None])).squeeze(-1)
 
-                batch_kappas[n, s][state] = (
-                    mus_s + Lambda_s_W_s_sigma2inv @ datapoint_norm
-                )  # is (H,)
+        kappas = to.zeros((N, S, H), dtype=self.precision, device=batch.device)
+        kappas.scatter_add_(-1, ai, kappa_A * m)
+        return mean_posterior(kappas, states.lpj[idx]) @ W.t()
+    # def data_estimator(
+    #     self,
+    #     idx: to.Tensor,
+    #     batch: to.Tensor,
+    #     states: TVOVariationalStates,
+    # ) -> to.Tensor:
+    #     """Estimator used for data reconstruction. Data reconstruction can only be supported
+    #     by a model if it implements this method. The estimator to be implemented is defined
+    #     as follows:""" r"""
+    #     :math:`\\langle \langle y_d \rangle_{p(y_d|\vec{s},\Theta)} \rangle_{q(\vec{s}|\mathcal{K},\Theta)}`  # noqa
+    #     """
+    #     # TODO Find solution to avoid redundant computations in `data_estimator` and
+    #     # `log_pseudo_joint`
+    #     # precision = self.precision
+    #     # lpj = states.lpj[idx]
+    #     # K = states.K[idx]
+    #     # batch_size, S, H = K.shape
+    #     # Kbool = K.to(dtype=to.bool)
+    #     # W = self.theta["W"]
+    #     # use_storage = self._use_storage and self._storage is not None and len(self._storage) > 0
 
-        return to.sum(W.unsqueeze(0) * mean_posterior(batch_kappas, lpj).unsqueeze(1), dim=2)
+    #     # notnan = to.logical_not(to.isnan(batch))
+
+    #     # batch_kappas = to.zeros((batch_size, S, H), dtype=precision, device=get_device())
+    #     # for n in range(batch_size):
+    #     #     for s in range(S):
+    #     #         state = Kbool[n, s]
+    #     #         if state.sum() == 0:
+    #     #             continue
+    #     #         hsh = _get_hash(state)
+
+    #     #         datapoint_notnan = batch[n][notnan[n]]
+
+    #     #         if use_storage:
+    #     #             assert self._storage is not None
+    #     #             assert hsh in self._storage
+    #     #             W_s, mus_s, Lambda_s_W_s_sigma2inv = (
+    #     #                 self._storage[hsh]["W_s"],
+    #     #                 self._storage[hsh]["mus_s"],
+    #     #                 self._storage[hsh]["Lambda_s_W_s_sigma2inv"],
+    #     #             )
+    #     #         else:
+    #     #             (
+    #     #                 W_s,
+    #     #                 mus_s,
+    #     #                 _,
+    #     #                 _,
+    #     #                 _,
+    #     #                 Lambda_s_W_s_sigma2inv,
+    #     #             ) = self._common_e_m_step_terms_nan(state, notnan[n])
+
+    #     #         datapoint_norm = datapoint_notnan - W_s @ mus_s  # (D,)
+
+    #     #         batch_kappas[n, s][state] = (
+    #     #             mus_s + Lambda_s_W_s_sigma2inv @ datapoint_norm
+    #     #         )  # is (H,)
+
+    #     # return to.sum(W.unsqueeze(0) * mean_posterior(batch_kappas, lpj).unsqueeze(1), dim=2)
+    #     lpj = states.lpj[idx]
+    #     Kbool = states.K[idx].to(dtype=to.bool, device=batch.device)
+    #     batch_size, S, H = Kbool.shape
+    #     obs = ~to.isnan(batch)
+
+    #     batch_kappas = to.zeros((batch_size, S, H), dtype=self.precision, device=batch.device)
+    #     for n in range(batch_size):
+    #         for s in range(S):
+    #             state = Kbool[n, s]
+    #             if state.any():
+    #                 batch_kappas[n, s][state] = self._posterior_mean_active(
+    #                     batch[n], state, obs[n]
+    #                 )
+
+    #     W = self.theta["W"]
+    #     return to.sum(W.unsqueeze(0) * mean_posterior(batch_kappas, lpj).unsqueeze(1), dim=2)
